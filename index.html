@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CFA Dashboard (Smart Fix v2.7)</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- React & ReactDOM (Production - Stabil) -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    
+    <!-- Babel -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- Prop-types (Wajib untuk Recharts UMD) -->
+    <script src="https://unpkg.com/prop-types/prop-types.min.js"></script>
+
+    <!-- Recharts (Versi Stabil 2.12.7) -->
+    <script src="https://unpkg.com/recharts@2.12.7/umd/Recharts.js"></script>
+    
+    <!-- SheetJS (Excel/CSV Parser) -->
+    <script src="https://cdn.sheetjs.com/xlsx-latest/package/dist/xlsx.full.min.js"></script>
+    
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        background: '#000000',
+                        surface: '#09090b',
+                        surfaceHighlight: '#27272a',
+                        primary: '#14532d', 
+                        danger: '#7f1d1d',
+                        muted: '#a1a1aa',
+                        border: '#27272a',
+                    }
+                }
+            }
+        }
+    </script>
+    
+    <style>
+        body { background-color: #000000; color: #e4e4e7; font-family: 'Inter', sans-serif; }
+        .glass-panel { background: linear-gradient(145deg, #18181b 0%, #09090b 100%); border: 1px solid #27272a; }
+        .animate-fade-in { animation: fade-in 0.5s ease-out forwards; }
+        @keyframes fade-in { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        /* Fix tooltip z-index */
+        .recharts-tooltip-wrapper { z-index: 50; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useMemo } = React;
+        
+        // Pastikan Recharts tersedia
+        const RechartsLib = window.Recharts || {};
+        const { LineChart, AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, BarChart, Bar, Cell, Legend } = RechartsLib;
+
+        // --- ICONS ---
+        const Icon = ({ name, size = 24, color = "currentColor" }) => {
+            useEffect(() => { if (window.lucide) window.lucide.createIcons(); }, [name]);
+            return <i data-lucide={name} style={{ width: size, height: size, color: color }}></i>;
+        };
+
+        // --- COMPONENTS ---
+        const Card = ({ title, value, subtext, trend, icon, colorClass }) => (
+            <div className="glass-panel p-6 rounded-xl shadow-lg relative overflow-hidden group">
+                <div className={`absolute top-0 right-0 p-4 opacity-10 group-hover:opacity-20 transition-opacity ${colorClass.text}`}>
+                    <Icon name={icon} size={64} />
+                </div>
+                <div className="flex justify-between items-start mb-2 relative z-10">
+                    <p className="text-sm font-medium text-muted">{title}</p>
+                    <div className={`p-2 rounded-md bg-opacity-20 ${colorClass.bg}`}>
+                        <Icon name={icon} size={18} color={colorClass.text} />
+                    </div>
+                </div>
+                <h3 className="text-2xl font-bold text-white mb-1 relative z-10">{value}</h3>
+                <div className="flex items-center gap-2 relative z-10">
+                    {trend !== undefined && (
+                        <span className={`text-xs font-bold px-1.5 py-0.5 rounded ${trend > 0 ? 'bg-green-900 text-green-200' : 'bg-red-900 text-red-200'}`}>
+                            {trend > 0 ? '+' : ''}{trend}%
+                        </span>
+                    )}
+                    <p className="text-xs text-muted">{subtext}</p>
+                </div>
+            </div>
+        );
+
+        const FileUpload = ({ onDataLoaded }) => {
+            const [isDragging, setIsDragging] = useState(false);
+            const [errorMsg, setErrorMsg] = useState(null);
+            const [isProcessing, setIsProcessing] = useState(false);
+
+            const handleFile = (file) => {
+                setErrorMsg(null);
+                setIsProcessing(true);
+                const reader = new FileReader();
+                
+                // Logic khusus untuk CSV text (mengatasi format error)
+                if(file.name.match(/\.(csv|txt)$/i)) {
+                    reader.onload = (e) => {
+                        let text = e.target.result;
+                        
+                        // --- SMART FIX LOGIC ---
+                        
+                        // 1. Deteksi Baris Kosong Berlebih
+                        text = text.trim();
+
+                        // 2. Deteksi Masalah Quote yang membungkus satu baris penuh
+                        // Contoh error: "2024-01-01,Customer,1000" (semua dalam satu kutip)
+                        const lines = text.split('\n');
+                        if (lines.length > 0) {
+                            // Cek baris pertama, apakah diawali dan diakhiri kutip tapi di dalamnya ada koma?
+                            const firstLine = lines[0].trim();
+                            if (firstLine.startsWith('"') && firstLine.endsWith('"') && firstLine.indexOf(',') > 0) {
+                                // Bersihkan kutip pembungkus di setiap baris
+                                text = lines.map(l => {
+                                    let clean = l.trim();
+                                    if (clean.startsWith('"') && clean.endsWith('"')) {
+                                        // Hapus kutip awal dan akhir saja
+                                        return clean.substring(1, clean.length - 1); 
+                                    }
+                                    return clean;
+                                }).join('\n');
+                                console.log("Auto-Fix: Quote wrapping detected and removed.");
+                            }
+                        }
+
+                        // 3. Deteksi Delimiter (Titik koma vs Koma)
+                        const firstRow = text.split('\n')[0];
+                        const semicolonCount = (firstRow.match(/;/g) || []).length;
+                        const commaCount = (firstRow.match(/,/g) || []).length;
+                        
+                        // Jika lebih banyak titik koma, ganti ke koma agar parser standar bisa baca
+                        // (Cara kasar tapi efektif untuk CSV sederhana)
+                        if (semicolonCount > commaCount) {
+                             text = text.replace(/;/g, ',');
+                             console.log("Auto-Fix: Semicolon delimiter detected and converted.");
+                        }
+
+                        try {
+                            const workbook = XLSX.read(text, { type: 'string', raw: true });
+                            processWorkbook(workbook);
+                        } catch (err) {
+                            setErrorMsg("Gagal parsing CSV: " + err.message);
+                            setIsProcessing(false);
+                        }
+                    };
+                    reader.readAsText(file);
+                } else {
+                    // Excel Binary (.xlsx, .xls)
+                    reader.onload = (e) => {
+                        try {
+                            const data = new Uint8Array(e.target.result);
+                            const workbook = XLSX.read(data, { type: 'array' });
+                            processWorkbook(workbook);
+                        } catch (err) {
+                            setErrorMsg("Gagal membaca Excel: " + err.message);
+                            setIsProcessing(false);
+                        }
+                    };
+                    reader.readAsArrayBuffer(file);
+                }
+            };
+
+            const processWorkbook = (workbook) => {
+                const sheetName = workbook.SheetNames[0];
+                const jsonData = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], {defval:""}); // defval agar kolom kosong tidak hilang
+                processData(jsonData);
+            };
+
+            const processData = (rawData) => {
+                try {
+                    console.log("Data Mentah Baris 1:", rawData[0]); 
+
+                    if (!rawData || rawData.length === 0) throw new Error("File kosong atau format tidak terbaca.");
+
+                    const cleanData = rawData.map(row => {
+                        // Helper untuk mencari nilai dari berbagai kemungkinan nama kolom (Case Insensitive)
+                        const findVal = (keywords) => {
+                            const keys = Object.keys(row);
+                            for (let kw of keywords) {
+                                // Cek exact match
+                                if (row[kw] !== undefined) return row[kw];
+                                // Cek case insensitive match
+                                const foundKey = keys.find(k => k.toLowerCase().trim() === kw.toLowerCase());
+                                if (foundKey) return row[foundKey];
+                                // Cek partial match (misal 'Total' ketemu 'Total Penjualan')
+                                const partialKey = keys.find(k => k.toLowerCase().includes(kw.toLowerCase()));
+                                if (partialKey) return row[partialKey];
+                            }
+                            return null;
+                        };
+
+                        const dateRaw = findVal(['Tanggal', 'Date', 'Tgl', 'Invoice Date']);
+                        const custRaw = findVal(['Pelanggan', 'Customer', 'Nama Pelanggan', 'Client']);
+                        const amountRaw = findVal(['Total Penjualan', 'Total', 'Amount', 'Grand Total', 'Nilai', 'Sales']);
+                        const cogsRaw = findVal(['HPP', 'COGS', 'Cost', 'Beban', 'Modal']);
+                        
+                        // Parse Angka (handling format mata uang teks spt "Rp 1.000.000")
+                        const parseNumber = (val) => {
+                            if (typeof val === 'number') return val;
+                            if (typeof val === 'string') {
+                                // Hapus "Rp", titik, koma(jika ribuan), spasi
+                                // Asumsi input CSV standard (titik = desimal atau tidak ada desimal)
+                                // Tapi di indo, titik = ribuan. Kita coba bersihkan semua non-digit dulu
+                                // Kecuali jika ada koma di akhir (desimal)
+                                let v = val.replace(/[^0-9,.-]/g, ''); 
+                                return parseFloat(v) || 0;
+                            }
+                            return 0;
+                        };
+
+                        return {
+                            date: dateRaw || '2024-01-01',
+                            customer: custRaw || 'Umum',
+                            amount: parseNumber(amountRaw),
+                            cogs: parseNumber(cogsRaw),
+                        };
+                    }).filter(r => r.amount > 0); // Hapus baris kosong/nol
+                    
+                    if (cleanData.length === 0) {
+                        throw new Error("Data ditemukan tapi kolom 'Total Penjualan' tidak terdeteksi. Cek nama header kolom Anda.");
+                    }
+
+                    setIsProcessing(false);
+                    onDataLoaded(cleanData);
+                } catch (error) {
+                    console.error(error);
+                    setErrorMsg(error.message);
+                    setIsProcessing(false);
+                }
+            };
+
+            const generateDummy = () => {
+                const dummyData = [];
+                const customers = ['PT Mega Konstruksi', 'CV Sejahtera Abadi', 'Toko Besi Jaya', 'Global Tech Indo', 'UD Tani Makmur'];
+                let date = new Date('2024-01-01');
+                for (let i = 0; i < 150; i++) {
+                    const amount = Math.floor(Math.random() * 50000000) + 5000000;
+                    dummyData.push({
+                        'Tanggal': date.toISOString().split('T')[0],
+                        'Pelanggan': customers[Math.floor(Math.random() * customers.length)],
+                        'Total Penjualan': amount,
+                        'HPP': amount * (Math.random() * 0.3 + 0.4) // Margin acak
+                    });
+                    date.setDate(date.getDate() + Math.floor(Math.random() * 3));
+                }
+                processData(dummyData);
+            };
+
+            return (
+                <div className="h-full flex flex-col items-center justify-center p-8 text-center space-y-6 animate-fade-in">
+                    <div 
+                        className={`w-full max-w-2xl border-2 border-dashed rounded-xl p-16 transition-all duration-300 ${isDragging ? 'border-green-500 bg-green-900/20 scale-105' : 'border-zinc-700 hover:border-zinc-500 hover:bg-zinc-900/30'}`}
+                        onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
+                        onDragLeave={() => setIsDragging(false)}
+                        onDrop={(e) => {
+                            e.preventDefault();
+                            setIsDragging(false);
+                            if (e.dataTransfer.files && e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]);
+                        }}
+                    >
+                        <div className="flex flex-col items-center gap-4">
+                            <div className="p-4 bg-zinc-800 rounded-full shadow-xl">
+                                <Icon name={isProcessing ? "loader-2" : "upload-cloud"} size={48} color={isProcessing ? "#22c55e" : "#a1a1aa"} />
+                            </div>
+                            <div>
+                                <h3 className="text-2xl font-bold text-white mb-2">{isProcessing ? "Memproses Data..." : "Upload Data Accurate"}</h3>
+                                <p className="text-muted">Drag & drop file CSV atau XLSX Anda di sini.</p>
+                                <p className="text-xs text-zinc-600 mt-1">Support: Format Standard, Format Error (Quotes), Semicolon</p>
+                            </div>
+                            
+                            {!isProcessing && (
+                                <label className="cursor-pointer bg-white text-black px-8 py-3 rounded-lg font-bold hover:bg-gray-200 transition shadow-lg hover:shadow-xl transform hover:-translate-y-1">
+                                    Pilih File
+                                    <input type="file" className="hidden" accept=".xlsx, .xls, .csv" onChange={(e) => handleFile(e.target.files[0])} />
+                                </label>
+                            )}
+                        </div>
+                    </div>
+                    
+                    {errorMsg && (
+                        <div className="p-4 bg-red-900/40 border border-red-500/50 text-red-200 rounded-lg max-w-2xl w-full flex items-center gap-3 animate-pulse">
+                            <Icon name="alert-triangle" size={20} />
+                            <span className="text-sm font-medium text-left">{errorMsg}</span>
+                        </div>
+                    )}
+                    
+                    <button onClick={generateDummy} className="text-sm text-green-500 hover:text-green-400 font-medium underline decoration-dotted underline-offset-4">
+                        Gunakan Data Dummy (Demo Mode)
+                    </button>
+                </div>
+            );
+        };
+
+        const Dashboard = ({ data, onReset }) => {
+            const kpi = useMemo(() => {
+                const totalRev = data.reduce((sum, item) => sum + item.amount, 0);
+                const totalCost = data.reduce((sum, item) => sum + item.cogs, 0);
+                const grossProfit = totalRev - totalCost;
+                const margin = totalRev > 0 ? (grossProfit / totalRev) * 100 : 0;
+                const aov = data.length > 0 ? totalRev / data.length : 0;
+                return { totalRev, grossProfit, margin, aov, txCount: data.length };
+            }, [data]);
+
+            const trendData = useMemo(() => {
+                const grouped = {};
+                data.forEach(d => {
+                    let dateKey = 'Unknown';
+                    try { 
+                        // Coba parsing tanggal
+                        let dateObj = new Date(d.date);
+                        if (isNaN(dateObj)) {
+                            // Coba format DD/MM/YYYY manual jika gagal
+                            const parts = d.date.split('/');
+                            if(parts.length===3) dateObj = new Date(parts[2], parts[1]-1, parts[0]);
+                        }
+                        if (!isNaN(dateObj)) dateKey = dateObj.toISOString().substring(0, 7); // YYYY-MM
+                    } catch(e) { dateKey = 'Others'; }
+                    
+                    if (!grouped[dateKey]) grouped[dateKey] = { name: dateKey, Revenue: 0, HPP: 0 };
+                    grouped[dateKey].Revenue += d.amount;
+                    grouped[dateKey].HPP += d.cogs;
+                });
+                return Object.values(grouped).sort((a, b) => a.name.localeCompare(b.name));
+            }, [data]);
+
+            const customerData = useMemo(() => {
+                const grouped = {};
+                data.forEach(d => {
+                    const name = d.customer || 'Tanpa Nama';
+                    if (!grouped[name]) grouped[name] = 0;
+                    grouped[name] += d.amount;
+                });
+                return Object.entries(grouped)
+                    .map(([name, value]) => ({ name, value }))
+                    .sort((b, a) => a.value - b.value)
+                    .slice(0, 7);
+            }, [data]);
+
+            const formatIDR = (val) => new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', maximumFractionDigits: 0 }).format(val);
+
+            return (
+                <div className="space-y-6 animate-fade-in pb-10">
+                    <div className="flex justify-between items-center pb-4 border-b border-zinc-800">
+                        <div>
+                            <h2 className="text-xl font-bold text-white tracking-tight">Financial Overview</h2>
+                            <p className="text-sm text-zinc-500">Analisis Performa & Risiko Keuangan</p>
+                        </div>
+                        <button onClick={onReset} className="flex items-center gap-2 px-4 py-2 text-sm bg-zinc-900 border border-zinc-700 rounded hover:bg-zinc-800 text-zinc-300 transition group">
+                            <Icon name="rotate-ccw" size={14} className="group-hover:-rotate-90 transition-transform"/> Reset Data
+                        </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+                        <Card title="Total Pendapatan" value={formatIDR(kpi.totalRev)} subtext="Total Sales Value" trend={12} icon="wallet" colorClass={{ bg: 'bg-green-500', text: 'text-green-500' }} />
+                        <Card title="Laba Kotor" value={formatIDR(kpi.grossProfit)} subtext="Revenue - HPP" trend={8.5} icon="trending-up" colorClass={{ bg: 'bg-blue-500', text: 'text-blue-500' }} />
+                        <Card title="Margin Laba" value={`${kpi.margin.toFixed(1)}%`} subtext="Target Min: 35%" trend={-2.1} icon="percent" colorClass={{ bg: 'bg-yellow-500', text: 'text-yellow-500' }} />
+                        <Card title="Rata-rata Order" value={formatIDR(kpi.aov)} subtext={`Dari ${kpi.txCount} Transaksi`} icon="shopping-cart" colorClass={{ bg: 'bg-purple-500', text: 'text-purple-500' }} />
+                    </div>
+
+                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                        <div className="glass-panel p-6 rounded-xl lg:col-span-2 shadow-lg">
+                            <h3 className="text-lg font-bold mb-6 text-white flex items-center gap-2">
+                                <Icon name="bar-chart-2" size={20} className="text-green-500"/> Tren Pendapatan vs HPP
+                            </h3>
+                            <div className="h-80 w-full">
+                                <ResponsiveContainer width="100%" height="100%">
+                                    <AreaChart data={trendData}>
+                                        <defs>
+                                            <linearGradient id="colorRev" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#22c55e" stopOpacity={0.3}/><stop offset="95%" stopColor="#22c55e" stopOpacity={0}/></linearGradient>
+                                            <linearGradient id="colorCost" x1="0" y1="0" x2="0" y2="1"><stop offset="5%" stopColor="#ef4444" stopOpacity={0.3}/><stop offset="95%" stopColor="#ef4444" stopOpacity={0}/></linearGradient>
+                                        </defs>
+                                        <CartesianGrid strokeDasharray="3 3" stroke="#27272a" vertical={false} />
+                                        <XAxis dataKey="name" stroke="#71717a" fontSize={12} tickLine={false} axisLine={false} />
+                                        <YAxis stroke="#71717a" fontSize={12} tickLine={false} axisLine={false} tickFormatter={(val) => `${(val/1000000).toFixed(0)}M`} />
+                                        <Tooltip contentStyle={{ backgroundColor: '#09090b', borderColor: '#27272a', color: '#fff' }} formatter={(value) => formatIDR(value)} />
+                                        <Legend />
+                                        <Area type="monotone" name="Pendapatan" dataKey="Revenue" stroke="#22c55e" fillOpacity={1} fill="url(#colorRev)" strokeWidth={3} />
+                                        <Area type="monotone" name="Beban (HPP)" dataKey="HPP" stroke="#ef4444" fillOpacity={1} fill="url(#colorCost)" strokeWidth={3} />
+                                    </AreaChart>
+                                </ResponsiveContainer>
+                            </div>
+                        </div>
+                        <div className="glass-panel p-6 rounded-xl shadow-lg flex flex-col">
+                            <div>
+                                <h3 className="text-lg font-bold mb-1 text-white flex items-center gap-2">
+                                    <Icon name="users" size={20} className="text-red-500"/> Risiko Konsentrasi
+                                </h3>
+                                <p className="text-xs text-muted mb-6">Prinsip Pareto: Pelanggan teratas mendominasi?</p>
+                            </div>
+                            <div className="h-full min-h-[250px] w-full flex-grow">
+                                <ResponsiveContainer width="100%" height="100%">
+                                    <BarChart data={customerData} layout="vertical" margin={{left: 0}}>
+                                        <CartesianGrid strokeDasharray="3 3" stroke="#27272a" horizontal={true} vertical={false} />
+                                        <XAxis type="number" hide />
+                                        <YAxis dataKey="name" type="category" width={110} stroke="#a1a1aa" fontSize={11} tickLine={false} axisLine={false} />
+                                        <Tooltip cursor={{fill: '#27272a'}} contentStyle={{ backgroundColor: '#09090b', borderColor: '#27272a' }} formatter={(value) => formatIDR(value)} />
+                                        <Bar dataKey="value" radius={[0, 4, 4, 0]} barSize={24}>
+                                            {customerData.map((entry, index) => <Cell key={`cell-${index}`} fill={index < 2 ? '#991b1b' : '#15803d'} />)}
+                                        </Bar>
+                                    </BarChart>
+                                </ResponsiveContainer>
+                            </div>
+                            <div className="mt-4 p-3 bg-red-900/10 border border-red-900/30 rounded text-xs text-zinc-400">
+                                <span className="text-red-400 font-bold">Insight:</span> Bar Merah menunjukkan klien Top-Tier. Kehilangan mereka berdampak signifikan pada Cashflow.
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        const App = () => {
+            const [data, setData] = useState(null);
+            useEffect(() => { if (window.lucide) window.lucide.createIcons(); }, []);
+            return (
+                <div className="min-h-screen p-6 md:p-8 bg-black selection:bg-green-900 selection:text-white">
+                    <header className="mb-10 flex flex-col md:flex-row justify-between md:items-end gap-4 border-b border-zinc-900 pb-6">
+                        <div>
+                            <h1 className="text-3xl font-bold tracking-tight text-white flex items-center gap-3">
+                                <div className="p-2 bg-gradient-to-tr from-green-900 to-black rounded-lg border border-green-800/30">
+                                    <Icon name="activity" className="text-green-500"/> 
+                                </div>
+                                Strategic CFO Dashboard
+                            </h1>
+                            <p className="text-muted mt-2 ml-1">Decision Support System & Financial Analytics (v2.7 Auto-Fix)</p>
+                        </div>
+                        <div className="hidden md:block text-right">
+                             <div className="text-[10px] uppercase tracking-wider text-zinc-600 font-bold mb-1">Status Sistem</div>
+                             <div className="flex items-center gap-2 text-xs text-green-500 bg-green-900/10 px-3 py-1.5 rounded-full border border-green-900/30">
+                                <span className="relative flex h-2 w-2">
+                                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span>
+                                  <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500"></span>
+                                </span>
+                                ONLINE & READY
+                             </div>
+                        </div>
+                    </header>
+                    <main>{data ? <Dashboard data={data} onReset={() => setData(null)} /> : <FileUpload onDataLoaded={setData} />}</main>
+                    <footer className="mt-20 border-t border-zinc-900 pt-6 text-center text-xs text-zinc-600">
+                        © 2024 CFA System Analyst. Data diproses secara lokal (Secure).
+                    </footer>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
